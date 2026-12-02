@@ -6,6 +6,7 @@ import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../app/app_controller.dart';
+import '../core/app_logger.dart';
 import '../core/update.dart';
 import '../platform/share_intake.dart';
 import 'bind_page.dart';
@@ -21,26 +22,28 @@ class DeepLinks with WidgetsBindingObserver {
     if (initial != null) _accept(initial);
   }
 
-  void _accept(Uri uri) {
-    if (uri.scheme == 'cliprelay' && uri.host == 'bind') bindUri.value = uri.toString();
+  bool _accept(Uri uri) {
+    if (uri.scheme == 'cliprelay' && uri.host == 'bind') {
+      AppLogger.instance.info('deeplink', 'received bind link');
+      bindUri.value = uri.toString();
+      return true;
+    }
+    return false;
   }
 
   @override
-  Future<bool> didPushRouteInformation(RouteInformation routeInformation) async {
-    _accept(routeInformation.uri);
-    return true;
-  }
+  Future<bool> didPushRouteInformation(RouteInformation routeInformation) async => _accept(routeInformation.uri);
 }
 
 const _toastTheme = ShadToastTheme(alignment: Alignment.topCenter);
 
-ShadThemeData _theme(Brightness brightness, MediaQueryData media) {
+ShadThemeData _theme(Brightness brightness, double width) {
   final dialog = ShadDialogTheme(
-    constraints: BoxConstraints(maxWidth: min(512, media.size.width - 32)),
+    constraints: BoxConstraints(maxWidth: max(0.0, min(512.0, width - 32.0))),
     removeBorderRadiusWhenTiny: false,
     titleTextAlign: TextAlign.start,
     descriptionTextAlign: TextAlign.start,
-    useSafeArea: false,
+    useSafeArea: true,
   );
   return ShadThemeData(
     brightness: brightness,
@@ -49,19 +52,19 @@ ShadThemeData _theme(Brightness brightness, MediaQueryData media) {
     destructiveToastTheme: _toastTheme,
     primaryDialogTheme: dialog,
     alertDialogTheme: dialog,
-    sheetTheme: ShadSheetTheme(
-      radius: const BorderRadius.vertical(top: Radius.circular(12)),
+    sheetTheme: const ShadSheetTheme(
+      radius: BorderRadius.vertical(top: Radius.circular(12)),
       removeBorderRadiusWhenTiny: false,
       titleTextAlign: TextAlign.start,
       descriptionTextAlign: TextAlign.start,
       useSafeArea: false,
-      padding: EdgeInsets.fromLTRB(24, 24, 24, 24 + media.padding.bottom),
+      padding: EdgeInsets.fromLTRB(20, 20, 20, 12),
     ),
     progressTheme: const ShadProgressTheme(minHeight: 8),
   );
 }
 
-class ClipRelayApp extends StatelessWidget {
+class ClipRelayApp extends StatefulWidget {
   const ClipRelayApp({super.key, required this.controller, required this.share, required this.links, this.update});
 
   final AppController controller;
@@ -70,31 +73,75 @@ class ClipRelayApp extends StatelessWidget {
   final UpdateService? update;
 
   @override
+  State<ClipRelayApp> createState() => _ClipRelayAppState();
+}
+
+class _ClipRelayAppState extends State<ClipRelayApp> {
+  late ThemeMode _themeMode;
+
+  @override
+  void initState() {
+    super.initState();
+    _themeMode = widget.controller.themeMode;
+    widget.controller.addListener(_syncTheme);
+  }
+
+  @override
+  void didUpdateWidget(covariant ClipRelayApp oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_syncTheme);
+      _themeMode = widget.controller.themeMode;
+      widget.controller.addListener(_syncTheme);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_syncTheme);
+    super.dispose();
+  }
+
+  void _syncTheme() {
+    if (_themeMode != widget.controller.themeMode && mounted) {
+      setState(() => _themeMode = widget.controller.themeMode);
+    }
+  }
+
+  Widget _buildRoot() => _AutoUpdateCheck(
+    update: widget.update,
+    child: ListenableBuilder(
+      listenable: widget.controller,
+      builder: (context, _) {
+        if (!widget.controller.ready) return const Scaffold(body: Center(child: CircularProgressIndicator()));
+        return widget.controller.bound
+            ? HomePage(controller: widget.controller, share: widget.share, links: widget.links, update: widget.update)
+            : BindPage(controller: widget.controller, share: widget.share, links: widget.links);
+      },
+    ),
+  );
+
+  @override
   Widget build(BuildContext context) {
-    final media = MediaQuery.of(context);
+    final width = MediaQuery.sizeOf(context).width;
     return ShadApp.custom(
-      theme: _theme(Brightness.light, media),
-      darkTheme: _theme(Brightness.dark, media),
+      themeMode: _themeMode,
+      theme: _theme(Brightness.light, width),
+      darkTheme: _theme(Brightness.dark, width),
       appBuilder: (context) => MaterialApp(
         title: '超级剪切板',
         debugShowCheckedModeBanner: false,
         theme: Theme.of(context),
         locale: const Locale('zh', 'CN'),
         supportedLocales: const [Locale('zh', 'CN')],
-        localizationsDelegates: GlobalMaterialLocalizations.delegates,
+        localizationsDelegates: const [
+          GlobalMaterialLocalizations.delegate,
+          GlobalWidgetsLocalizations.delegate,
+          GlobalCupertinoLocalizations.delegate,
+        ],
         builder: (context, child) => ShadAppBuilder(child: child),
-        home: _AutoUpdateCheck(
-          update: update,
-          child: ListenableBuilder(
-            listenable: controller,
-            builder: (context, _) {
-              if (!controller.ready) return const Scaffold(body: Center(child: CircularProgressIndicator()));
-              return controller.bound
-                  ? HomePage(controller: controller, share: share, links: links, update: update)
-                  : BindPage(controller: controller, links: links);
-            },
-          ),
-        ),
+        onGenerateInitialRoutes: (_) => [MaterialPageRoute<void>(builder: (_) => _buildRoot())],
+        onGenerateRoute: (_) => MaterialPageRoute<void>(builder: (_) => _buildRoot()),
       ),
     );
   }
@@ -115,15 +162,23 @@ class _AutoUpdateCheckState extends State<_AutoUpdateCheck> {
   void initState() {
     super.initState();
     final update = widget.update;
-    if (update != null) WidgetsBinding.instance.addPostFrameCallback((_) => checkForUpdate(context, update));
+    if (update != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) checkForUpdate(context, update);
+      });
+    }
   }
 
   @override
   Widget build(BuildContext context) => widget.child;
 }
 
-void showMessage(BuildContext context, Object message) {
-  ShadToaster.of(context).show(ShadToast(description: Text('$message')));
+void showMessage(BuildContext context, Object message, {bool destructive = false}) {
+  final toaster = ShadToaster.maybeOf(context);
+  if (toaster == null) return;
+  toaster.show(
+    destructive ? ShadToast.destructive(description: Text('$message')) : ShadToast(description: Text('$message')),
+  );
 }
 
 Future<void> copyText(BuildContext context, String text, {String done = '已复制'}) async {

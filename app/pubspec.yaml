@@ -1,7 +1,7 @@
 name: clip_relay
 description: 超级剪切板移动端：与电脑端通过取件码互传文本、图片和文件。
 publish_to: none
-version: 1.0.0+1
+version: 1.1.0+1
 
 environment:
   sdk: ^3.10.4

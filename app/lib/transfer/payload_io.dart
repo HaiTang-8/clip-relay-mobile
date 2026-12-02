@@ -142,7 +142,8 @@ String _truncateUtf8(String value, int maxBytes) {
 }
 
 String safeFileName(String name, int index) {
-  var base = p.basename(name.replaceAll('\\', '/')).replaceAll(RegExp(r'[\x00-\x1f\x7f:*?"<>|]'), '_').trim();
+  final cleaned = name.replaceAll('\\', '/').replaceAll(RegExp(r'/+$'), '');
+  var base = p.basename(cleaned).replaceAll(RegExp(r'[\x00-\x1f\x7f/\\:*?"<>|]'), '_').trim();
   if (utf8.encode(base).length > 200) {
     final ext = p.extension(base);
     final keep = ext.length <= 16 ? ext : '';
@@ -181,6 +182,7 @@ class EntrySink {
       name = '$stem ($n)$ext';
     }
     final path = p.join(directory!.path, name);
+    if (!p.isWithin(directory!.path, path)) throw const FormatException('unsafe entry path');
     files.add(ReceivedFile(path: path, name: name, mime: entry.mime, size: entry.size));
     _file = await File(path).open(mode: FileMode.write);
   }

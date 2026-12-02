@@ -13,6 +13,7 @@ String formatBytes(int bytes) {
 }
 
 String _two(int v) => v.toString().padLeft(2, '0');
+String _three(int v) => v.toString().padLeft(3, '0');
 
 String formatTime(DateTime time) {
   final t = time.toLocal();
@@ -20,6 +21,16 @@ String formatTime(DateTime time) {
   final hm = '${_two(t.hour)}:${_two(t.minute)}';
   if (t.year == now.year && t.month == now.month && t.day == now.day) return '今天 $hm';
   return '${t.year == now.year ? '' : '${t.year}年'}${t.month}月${t.day}日 $hm';
+}
+
+String formatClockTime(DateTime time) {
+  final t = time.toLocal();
+  return '${_two(t.hour)}:${_two(t.minute)}:${_two(t.second)}.${_three(t.millisecond)}';
+}
+
+String formatDateTime(DateTime time) {
+  final t = time.toLocal();
+  return '${t.year}-${_two(t.month)}-${_two(t.day)} ${_two(t.hour)}:${_two(t.minute)}:${_two(t.second)}';
 }
 
 String formatRemaining(DateTime expiresAt) {
@@ -31,5 +42,13 @@ String formatRemaining(DateTime expiresAt) {
 }
 
 String formatFpr(String? hex) => hex == null ? '无公钥' : formatFingerprint(hex);
+
+String formatHost(String? url) {
+  final trimmed = url?.trim() ?? '';
+  if (trimmed.isEmpty) return '未配置';
+  final uri = Uri.tryParse(trimmed);
+  if (uri == null || uri.host.isEmpty) return trimmed;
+  return uri.hasPort ? '${uri.host}:${uri.port}' : uri.host;
+}
 
 const expiryOptions = {'1h': '1 小时', '24h': '24 小时', '7d': '7 天'};

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 import 'package:relay_crypto/relay_crypto.dart';
 
+import '../core/app_logger.dart';
 import '../core/models.dart';
 import '../core/relay_api.dart';
 import 'block_transport.dart';
@@ -39,29 +40,70 @@ class ReceivedContent {
 typedef SenderKeyLookup = List<int>? Function(String deviceId);
 
 class ReceiveService {
-  ReceiveService({required this.api, required this.me, required this.transport, required this.workDir, this.retryDelay = const Duration(seconds: 1)});
+  ReceiveService({
+    required this.api,
+    required this.me,
+    required this.transport,
+    required this.workDir,
+    Directory? receivedRoot,
+    this.retryDelay = const Duration(seconds: 1),
+  }) : _receivedRoot = receivedRoot ?? Directory(p.join(workDir.path, 'received'));
 
   final RelayApi api;
   final DeviceCredentials me;
   final BlockTransport transport;
   final Directory workDir;
+  final Directory _receivedRoot;
   final Duration retryDelay;
 
-  Directory receivedDir(String itemId) => Directory(p.join(workDir.path, 'received', itemId));
-  Directory _inboxDir(String itemId) => Directory(p.join(workDir.path, 'inbox', itemId));
+  Directory receivedDir(String itemId) {
+    final id = validateItemId(itemId);
+    final dir = Directory(p.join(_receivedRoot.path, id));
+    if (!p.isWithin(_receivedRoot.path, dir.path)) throw const FormatException('unsafe itemId path');
+    return dir;
+  }
+
+  Directory _inboxDir(String itemId) {
+    final id = validateItemId(itemId);
+    final inboxRoot = p.join(workDir.path, 'inbox');
+    final dir = Directory(p.join(inboxRoot, id));
+    if (!p.isWithin(inboxRoot, dir.path)) throw const FormatException('unsafe itemId path');
+    return dir;
+  }
+
+  Future<void> _deleteIfEmpty(Directory dir) async {
+    if (await dir.exists() && await dir.list().isEmpty) {
+      await dir.delete();
+    }
+  }
 
   Future<OpenedItem> open(RelayItem item, SenderKeyLookup senderKey) async {
     final header = item.header, signature = item.signature;
-    if (header == null || signature == null) throw const TransferException('取件数据不完整');
+    if (header == null || signature == null) {
+      AppLogger.instance.warn('receive', 'open failed item=${item.itemId} sender=${item.senderDeviceId} reason=incomplete_header');
+      throw const TransferException('取件数据不完整');
+    }
     final stanzaJson = (header['recipients'] as List? ?? const []).cast<Map>().where((s) => s['deviceId'] == me.deviceId).firstOrNull;
-    if (stanzaJson == null) throw const UndecryptableException();
+    if (stanzaJson == null) {
+      AppLogger.instance.warn('receive', 'open failed item=${item.itemId} sender=${item.senderDeviceId} reason=missing_own_stanza me=${me.deviceId}');
+      throw const UndecryptableException();
+    }
     final key = item.senderDeviceId == me.deviceId ? me.keys.ed25519PublicKey : senderKey(item.senderDeviceId);
-    if (key == null) throw const TransferException('无法校验来源：发送设备已不在订阅中或其指纹已变化');
+    if (key == null) {
+      AppLogger.instance.warn('receive', 'open failed item=${item.itemId} sender=${item.senderDeviceId} reason=missing_sender_key');
+      throw const TransferException('无法校验来源：发送设备已不在订阅中或其指纹已变化');
+    }
     try {
       await verifyHeader(header, signature, key);
-      if (header['itemId'] != item.itemId || header['senderDeviceId'] != item.senderDeviceId) {
-        throw RelayCryptoException('Header does not match item');
-      }
+    } on RelayCryptoException catch (error) {
+      AppLogger.instance.warn('receive', 'open failed item=${item.itemId} sender=${item.senderDeviceId} reason=signature_error', error: error);
+      throw const TransferException('取件校验失败，内容可能被篡改');
+    }
+    if (header['itemId'] != item.itemId || header['senderDeviceId'] != item.senderDeviceId) {
+      AppLogger.instance.warn('receive', 'open failed item=${item.itemId} sender=${item.senderDeviceId} reason=header_mismatch');
+      throw const TransferException('取件校验失败，内容可能被篡改');
+    }
+    try {
       final plaintextSize = header['plaintextSize'], salt = header['salt'], encManifest = header['encManifest'];
       final ephPub = stanzaJson['ephPub'], wrappedKey = stanzaJson['wrappedKey'];
       if (plaintextSize is! int || salt is! String || encManifest is! String || ephPub is! String || wrappedKey is! String) {
@@ -76,9 +118,11 @@ class ReceiveService {
         await decryptManifest(encManifest, fileKey: fileKey, salt: saltBytes, itemId: item.itemId),
       )..validate(plaintextSize);
       return OpenedItem(item: item, manifest: manifest, fileKey: fileKey, salt: saltBytes, plaintextSize: plaintextSize);
-    } on RelayCryptoException {
+    } on RelayCryptoException catch (error) {
+      AppLogger.instance.warn('receive', 'open failed item=${item.itemId} sender=${item.senderDeviceId} reason=aead_error', error: error);
       throw const TransferException('取件校验失败，内容可能被篡改');
-    } on FormatException {
+    } on FormatException catch (error) {
+      AppLogger.instance.warn('receive', 'open failed item=${item.itemId} sender=${item.senderDeviceId} reason=format_error', error: error);
       throw const TransferException('取件格式无效');
     }
   }
@@ -86,6 +130,10 @@ class ReceiveService {
   Future<ReceivedContent> download(OpenedItem opened, {required ProgressCallback onProgress, required CancelToken cancel}) async {
     final itemId = opened.item.itemId;
     final info = await api.downloadUrls(itemId);
+    AppLogger.instance.info(
+      'receive',
+      'download start item=$itemId kind=${opened.manifest.kind} bytes=${opened.plaintextSize} inline=${info.inline} blocks=${info.blocks.length}',
+    );
     final totalCiphertext = ciphertextSize(opened.plaintextSize);
     final outDir = receivedDir(itemId);
     if (await outDir.exists()) await outDir.delete(recursive: true);
@@ -93,11 +141,14 @@ class ReceiveService {
     final sink = EntrySink(opened.manifest, directory: outDir);
     try {
       if (info.inline) {
+        cancel.throwIfCancelled();
         final ciphertext = base64UrlDecodeNoPad(info.inlineCiphertext ?? '');
         if (ciphertext.length != totalCiphertext) throw const TransferException('取件数据大小异常');
         await for (final chunk in decryptStream(Stream.value(ciphertext), fileKey: opened.fileKey, salt: opened.salt, itemId: itemId)) {
+          cancel.throwIfCancelled();
           await sink.add(chunk);
         }
+        cancel.throwIfCancelled();
       } else {
         final expected = splitStorageBlocks(totalCiphertext);
         final sources = {for (final block in info.blocks) block.index: block};
@@ -123,20 +174,30 @@ class ReceiveService {
         }
       }
       await sink.close();
-    } on RelayCryptoException {
+    } on RelayCryptoException catch (error) {
+      AppLogger.instance.error('receive', 'download failed item=$itemId reason=aead_error', error: error);
       await sink.discard();
       await clearReceived(itemId);
       throw const TransferException('解密失败，内容可能被篡改');
     } on FormatException catch (error) {
+      AppLogger.instance.error('receive', 'download failed item=$itemId reason=format_or_hash_error', error: error);
       await sink.discard();
       await clearReceived(itemId);
       throw TransferException(error.message);
-    } catch (_) {
+    } on TransferCancelled {
+      AppLogger.instance.info('receive', 'download cancelled item=$itemId');
       await sink.discard();
+      await _deleteIfEmpty(outDir);
+      rethrow;
+    } catch (error, st) {
+      AppLogger.instance.error('receive', 'download failed item=$itemId', error: error, stackTrace: st);
+      await sink.discard();
+      await _deleteIfEmpty(outDir);
       rethrow;
     }
     final inbox = _inboxDir(itemId);
     if (await inbox.exists()) await inbox.delete(recursive: true);
+    AppLogger.instance.info('receive', 'download complete item=$itemId kind=${opened.manifest.kind} files=${sink.files.length}');
     return opened.manifest.kind == 'text'
         ? ReceivedContent(kind: 'text', text: sink.text)
         : ReceivedContent(kind: opened.manifest.kind, files: sink.files);
@@ -151,10 +212,13 @@ class ReceiveService {
     for (var block in blocks) {
       final file = File(p.join(dir.path, '${block.index}.blk'));
       files.add(file);
-      if (await file.exists() && await file.length() == block.size) {
-        base += block.size;
-        onProgress(TransferProgress(TransferPhase.downloading, base, total));
-        continue;
+      if (await file.exists()) {
+        if (await file.length() == block.size) {
+          base += block.size;
+          onProgress(TransferProgress(TransferPhase.downloading, base, total));
+          continue;
+        }
+        await file.delete();
       }
       for (var attempt = 1;; attempt++) {
         cancel.throwIfCancelled();
@@ -166,9 +230,22 @@ class ReceiveService {
           break;
         } on TransferException catch (error) {
           if (await file.exists()) await file.delete();
-          if (attempt >= SendService.maxBlockAttempts) rethrow;
+          if (attempt >= SendService.maxBlockAttempts) {
+            AppLogger.instance.error(
+              'receive',
+              'download block failed item=$itemId index=${block.index} attempt=$attempt status=${error.statusCode}',
+              error: error,
+            );
+            rethrow;
+          }
+          AppLogger.instance.warn(
+            'receive',
+            'download block retry item=$itemId index=${block.index} attempt=$attempt status=${error.statusCode}',
+            error: error,
+          );
           if (error.statusCode == 403) {
             final index = block.index;
+            AppLogger.instance.warn('receive', 'download block 403 refreshing urls item=$itemId index=$index');
             block = (await api.downloadUrls(itemId)).blocks.firstWhere((b) => b.index == index);
           }
           await Future<void>.delayed(retryDelay * attempt);

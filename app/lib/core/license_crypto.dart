@@ -115,14 +115,21 @@ Future<Map<String, String>> sealJson(Object? payload, List<int> key, {List<int>?
 
 Future<dynamic> openJson(Map<String, dynamic> envelope, List<int> key) async {
   try {
+    final iv = _decodeB64(envelope['iv']);
+    final tag = _decodeB64(envelope['tag']);
+    if (iv.length != 12 || tag.length != 16) {
+      throw const LicenseException('授权服务器响应格式无效');
+    }
     final plaintext = await _aes.decrypt(
-      SecretBox(_decodeB64(envelope['ciphertext']), nonce: _decodeB64(envelope['iv']), mac: Mac(_decodeB64(envelope['tag']))),
+      SecretBox(_decodeB64(envelope['ciphertext']), nonce: iv, mac: Mac(tag)),
       secretKey: SecretKey(key),
     );
     return jsonDecode(utf8.decode(plaintext));
   } on SecretBoxAuthenticationError {
     throw const LicenseException('授权服务器响应解密失败');
   } on FormatException {
+    throw const LicenseException('授权服务器响应格式无效');
+  } on ArgumentError {
     throw const LicenseException('授权服务器响应格式无效');
   }
 }

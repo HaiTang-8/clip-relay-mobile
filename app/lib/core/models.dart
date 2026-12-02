@@ -1,5 +1,12 @@
 import 'package:relay_crypto/relay_crypto.dart';
 
+final RegExp _itemIdPattern = RegExp(r'^[A-Za-z0-9_-]{1,128}$');
+
+String validateItemId(String id) {
+  if (!_itemIdPattern.hasMatch(id)) throw const FormatException('invalid itemId');
+  return id;
+}
+
 class DeviceCredentials {
   const DeviceCredentials({
     required this.serverUrl,
@@ -155,7 +162,7 @@ class RelayItem {
   });
 
   factory RelayItem.fromJson(Map<String, dynamic> json) => RelayItem(
-        itemId: json['itemId'] as String,
+        itemId: validateItemId(json['itemId'] as String),
         pickupCode: json['pickupCode'] as String,
         senderDeviceId: json['senderDeviceId'] as String,
         plaintextSize: json['plaintextSize'] as int,
@@ -216,7 +223,7 @@ class CreatedItem {
   const CreatedItem({required this.itemId, required this.pickupCode, required this.inline, required this.blocks, required this.uploadExpiresAt});
 
   factory CreatedItem.fromJson(Map<String, dynamic> json) => CreatedItem(
-        itemId: json['itemId'] as String,
+        itemId: validateItemId(json['itemId'] as String),
         pickupCode: json['pickupCode'] as String,
         inline: json['inline'] as bool,
         uploadExpiresAt: DateTime.tryParse(json['uploadExpiresAt'] as String? ?? ''),

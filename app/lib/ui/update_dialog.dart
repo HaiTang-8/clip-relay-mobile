@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import '../core/app_logger.dart';
 import '../core/update.dart';
 import '../platform/installer.dart';
 import 'app.dart';
@@ -16,7 +17,8 @@ Future<void> checkForUpdate(BuildContext context, UpdateService service, {bool m
   try {
     info = await service.check(manual: manual);
   } on UpdateException catch (e) {
-    if (manual && context.mounted) showMessage(context, e);
+    AppLogger.instance.warn('update', 'ui check failed manual=$manual: ${e.message}');
+    if (manual && context.mounted) showMessage(context, e.message, destructive: true);
     return;
   }
   if (!context.mounted) return;
@@ -59,6 +61,7 @@ class _DownloadDialog extends StatefulWidget {
 }
 
 class _DownloadDialogState extends State<_DownloadDialog> {
+  final _anchorKey = GlobalKey();
   double _progress = 0;
   File? _file;
   String? _error;
@@ -87,30 +90,41 @@ class _DownloadDialogState extends State<_DownloadDialog> {
       final file = await widget.service.download(
         widget.info.asset,
         onProgress: (v) {
-          if (mounted) setState(() => _progress = v);
+          if (mounted && !_cancelled) setState(() => _progress = v);
         },
         cancelled: () => _cancelled,
       );
-      if (!mounted) return;
+      if (_cancelled || !mounted) return;
       setState(() => _file = file);
+      if (_cancelled || !mounted) return;
       await _install();
     } on UpdateCancelled {
       return;
     } on UpdateException catch (e) {
-      if (mounted) setState(() => _error = e.message);
+      AppLogger.instance.warn('update', 'ui download failed version=${widget.info.version}: ${e.message}');
+      if (mounted && !_cancelled) setState(() => _error = e.message);
     }
   }
 
-  Future<void> _install() async {
-    final file = _file!;
+  Future<void> _install({BuildContext? originContext}) async {
+    if (_cancelled || !mounted) return;
+    final file = _file;
+    if (file == null) return;
     if (_ios) {
-      await shareIpa(file, context);
+      try {
+        final anchorContext = originContext ?? _anchorKey.currentContext ?? context;
+        await shareIpa(file, anchorContext);
+      } catch (e, st) {
+        AppLogger.instance.warn('update', 'shareIpa failed version=${widget.info.version}', error: e, stackTrace: st);
+        if (mounted && !_cancelled) setState(() => _error = '无法打开分享面板：$e');
+      }
       return;
     }
     try {
-      if (!await installApk(file) && mounted) showMessage(context, '请允许本应用安装未知应用，返回后点「安装」');
-    } catch (e) {
-      if (mounted) setState(() => _error = '无法打开安装程序：$e');
+      if (!await installApk(file) && mounted && !_cancelled) showMessage(context, '请允许本应用安装未知应用，返回后点「安装」');
+    } catch (e, st) {
+      AppLogger.instance.warn('update', 'installApk failed version=${widget.info.version}', error: e, stackTrace: st);
+      if (mounted && !_cancelled) setState(() => _error = '无法打开安装程序：$e');
     }
   }
 
@@ -118,22 +132,37 @@ class _DownloadDialogState extends State<_DownloadDialog> {
   Widget build(BuildContext context) {
     final source = widget.service.sourceUrl;
     final ready = _file != null;
-    return ShadDialog(
-      title: Text(ready ? '下载完成' : '正在下载 v${widget.info.version}'),
-      description: Text(
-        _error ??
-            (ready
-                ? (_ios ? '在分享面板中选择「全能签」导入，签名后安装。也可以在全能签中添加软件源，以后直接在全能签里更新。' : '在系统安装界面确认安装。')
-                : '${(_progress * 100).toStringAsFixed(0)}% · ${formatBytes(widget.info.asset.size)}'),
+    return PopScope(
+      onPopInvokedWithResult: (_, _) => _cancelled = true,
+      child: ShadDialog(
+        title: Text(ready ? '下载完成' : '正在下载 v${widget.info.version}', key: _anchorKey),
+        description: Text(
+          _error ??
+              (ready
+                  ? (_ios ? '在分享面板中选择「全能签」导入，签名后安装。也可以在全能签中添加软件源，以后直接在全能签里更新。' : '在系统安装界面确认安装。')
+                  : '${(_progress * 100).toStringAsFixed(0)}% · ${formatBytes(widget.info.asset.size)}'),
+        ),
+        actions: [
+          ShadButton.outline(
+            onPressed: () {
+              _cancelled = true;
+              Navigator.pop(context);
+            },
+            child: Text(ready ? '关闭' : '取消'),
+          ),
+          if (_error != null && !ready) ShadButton(onPressed: _download, child: const Text('重试')),
+          if (ready && _ios && source != null)
+            ShadButton.outline(onPressed: () => copyText(context, source.toString(), done: '软件源地址已复制'), child: const Text('复制软件源')),
+          if (ready)
+            Builder(
+              builder: (btnContext) => ShadButton(
+                onPressed: () => _install(originContext: btnContext),
+                child: Text(_ios ? '分享给全能签' : '安装'),
+              ),
+            ),
+        ],
+        child: ready || _error != null ? null : Padding(padding: const EdgeInsets.only(top: 8), child: ShadProgress(value: _progress)),
       ),
-      actions: [
-        ShadButton.outline(onPressed: () => Navigator.pop(context), child: Text(ready ? '关闭' : '取消')),
-        if (_error != null && !ready) ShadButton(onPressed: _download, child: const Text('重试')),
-        if (ready && _ios && source != null)
-          ShadButton.outline(onPressed: () => copyText(context, source.toString(), done: '软件源地址已复制'), child: const Text('复制软件源')),
-        if (ready) ShadButton(onPressed: _install, child: Text(_ios ? '分享给全能签' : '安装')),
-      ],
-      child: ready || _error != null ? null : Padding(padding: const EdgeInsets.only(top: 8), child: ShadProgress(value: _progress)),
     );
   }
 }

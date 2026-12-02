@@ -34,7 +34,14 @@ class CancelToken {
     }
   }
 
-  void onCancel(void Function() listener) => _cancelled ? listener() : _listeners.add(listener);
+  void Function() onCancel(void Function() listener) {
+    if (_cancelled) {
+      listener();
+      return () {};
+    }
+    _listeners.add(listener);
+    return () => _listeners.remove(listener);
+  }
 
   void throwIfCancelled() {
     if (_cancelled) throw const TransferCancelled();
@@ -50,26 +57,38 @@ abstract class BlockTransport {
 }
 
 class HttpBlockTransport implements BlockTransport {
-  HttpBlockTransport([HttpClient? client]) : _client = client ?? HttpClient();
+  HttpBlockTransport({HttpClient? client, this.requireHttps = false}) : _client = client ?? HttpClient();
 
   final HttpClient _client;
+  final bool requireHttps;
+
+  Uri _parseUrl(String raw, String label) {
+    final uri = Uri.parse(raw);
+    if (requireHttps && uri.scheme != 'https') {
+      throw TransferException('$label失败：存储地址必须使用 HTTPS');
+    }
+    return uri;
+  }
 
   Future<T> _run<T>(CancelToken cancel, Future<T> Function(void Function(void Function()) onAbort) body) async {
     cancel.throwIfCancelled();
     void Function()? abort;
-    cancel.onCancel(() => abort?.call());
+    final unsubscribe = cancel.onCancel(() => abort?.call());
     try {
       return await body((fn) => abort = fn);
     } catch (error) {
       if (cancel.isCancelled) throw const TransferCancelled();
       if (error is TransferException) rethrow;
       throw TransferException('网络传输失败：$error');
+    } finally {
+      unsubscribe();
     }
   }
 
   @override
   Future<void> upload(TransferUrl target, File file, {required ByteProgress onProgress, required CancelToken cancel}) => _run(cancel, (onAbort) async {
-        final request = await _client.openUrl(target.method, Uri.parse(target.url));
+        final uri = _parseUrl(target.url, '上传');
+        final request = await _client.openUrl(target.method, uri);
         onAbort(() => request.abort(const TransferCancelled()));
         target.headers.forEach(request.headers.set);
         request.contentLength = await file.length();
@@ -88,7 +107,8 @@ class HttpBlockTransport implements BlockTransport {
 
   @override
   Future<void> download(TransferUrl source, File file, {required ByteProgress onProgress, required CancelToken cancel}) => _run(cancel, (onAbort) async {
-        final request = await _client.openUrl(source.method, Uri.parse(source.url));
+        final uri = _parseUrl(source.url, '下载');
+        final request = await _client.openUrl(source.method, uri);
         onAbort(() => request.abort(const TransferCancelled()));
         source.headers.forEach(request.headers.set);
         final response = await request.close();
@@ -105,9 +125,12 @@ class HttpBlockTransport implements BlockTransport {
             onProgress(received);
             return chunk;
           }));
-        } finally {
           await sink.close();
+          await partial.rename(file.path);
+        } catch (_) {
+          await sink.close();
+          if (await partial.exists()) await partial.delete();
+          rethrow;
         }
-        await partial.rename(file.path);
       });
 }

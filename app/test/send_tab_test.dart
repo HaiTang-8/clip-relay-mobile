@@ -94,7 +94,7 @@ void main() {
     );
     await pumpSendTab(tester);
 
-    await tester.runAsync(() async => tester.tap(find.text('图片')));
+    await tester.runAsync(() async => tester.tap(find.text('相册')));
     await waitFor(tester, () => find.text('a.png').evaluate().isNotEmpty);
     expect(find.text('b.png'), findsOneWidget);
 

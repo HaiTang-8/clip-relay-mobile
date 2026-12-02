@@ -132,6 +132,6 @@ void main() {
 
     await service.trustCurrentKey(RelayDevice.fromJson(other.toJson()));
     trusted = await service.reconcile(me, await api.listDevices());
-    expect(stateOf(other.deviceId), TrustState.firstUse);
+    expect(stateOf(other.deviceId), TrustState.verified);
   });
 }
